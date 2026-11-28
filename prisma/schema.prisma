@@ -1,0 +1,212 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// Usuário do sistema. Todo usuário pode solicitar peças; as permissões extras são flags.
+model User {
+  id           String   @id @default(cuid())
+  name         String
+  username     String   @unique
+  passwordHash String
+  active       Boolean  @default(true)
+  isAdmin      Boolean  @default(false) // recepção / gestão: vê tudo, configura, recebe notificações de compra
+  isBuyer      Boolean  @default(false) // comprador: vê tudo, registra compras, recebe cobranças
+  canReceive   Boolean  @default(false) // pode confirmar que a encomenda chegou na loja
+  seeAll       Boolean  @default(false) // técnico que pode ver todas as solicitações
+  apiToken     String   @unique @default(cuid()) // token usado pelo Atalho do iPhone
+  createdAt    DateTime @default(now())
+
+  requests         Request[]          @relation("requester")
+  purchases        Purchase[]         @relation("buyer")
+  received         Purchase[]         @relation("receiver")
+  notifications    Notification[]
+  pushSubs         PushSubscription[]
+  events           Event[]
+}
+
+/// Configurações globais (linha única id = 1)
+model Settings {
+  id                     Int     @id @default(1)
+  techSeeAll             Boolean @default(false) // todos os técnicos veem todas as solicitações
+  reminderMinutes        Int     @default(60)    // intervalo de cobrança ao comprador
+  escalateAfterHours     Int     @default(4)     // após X horas pendente, avisa os admins
+  businessStartHour      Int     @default(8)
+  businessEndHour        Int     @default(18)
+  workSaturday           Boolean @default(true)
+  autoLinkMinConfidence  Int     @default(80)    // 0-100: confiança mínima para vincular sozinho
+}
+
+enum RequestStatus {
+  PENDENTE    // aguardando compra
+  COMPRADO    // compra registrada
+  A_CAMINHO   // enviado pelo vendedor
+  CHEGOU      // chegou na loja (recepção confirmou)
+  RECEBIDO    // técnico confirmou que pegou a peça
+  CANCELADO
+}
+
+enum Urgency {
+  NORMAL
+  URGENTE
+}
+
+/// Solicitação de peça feita pelo técnico, ligada a uma OS do INFOR OS
+model Request {
+  id            String        @id @default(cuid())
+  number        Int           @default(autoincrement()) @unique
+  osNumber      String
+  part          String        // descrição da peça
+  model         String?       // modelo / part number / equipamento
+  link          String?       // link sugerido
+  notes         String?
+  quantity      Int           @default(1)
+  urgency       Urgency       @default(NORMAL)
+  status        RequestStatus @default(PENDENTE)
+  requesterId   String
+  requester     User          @relation("requester", fields: [requesterId], references: [id])
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+  lastReminderAt DateTime?
+  escalatedAt   DateTime?
+  receivedAt    DateTime?     // técnico confirmou
+  receivedPhotoId String?
+  receivedPhoto Attachment?   @relation("receivedPhoto", fields: [receivedPhotoId], references: [id])
+  cancelReason  String?
+
+  items  PurchaseItem[]
+  events Event[]
+
+  @@index([status])
+  @@index([osNumber])
+}
+
+enum Platform {
+  MERCADO_LIVRE
+  SHOPEE
+  ALIEXPRESS
+  AMAZON
+  OUTRO
+}
+
+enum PurchaseStatus {
+  A_VINCULAR  // compra lida mas ainda não ligada a nenhuma solicitação
+  COMPRADO
+  A_CAMINHO
+  CHEGOU
+  CANCELADO
+}
+
+enum Source {
+  EMAIL
+  PRINT
+  MANUAL
+}
+
+/// Pedido feito numa loja online (pode conter itens de várias OS)
+model Purchase {
+  id               String         @id @default(cuid())
+  number           Int            @default(autoincrement()) @unique
+  platform         Platform       @default(MERCADO_LIVRE)
+  orderNumber      String?
+  seller           String?
+  total            Decimal?       @db.Decimal(10, 2)
+  shipping         Decimal?       @db.Decimal(10, 2)
+  purchasedAt      DateTime       @default(now())
+  deliveryFrom     DateTime?      // previsão (início da janela)
+  deliveryTo       DateTime?      // previsão (fim da janela)
+  deliveryText     String?        // texto original: "Chega entre 2 e 5 de dezembro"
+  trackingCode     String?
+  status           PurchaseStatus @default(COMPRADO)
+  source           Source         @default(MANUAL)
+  extraction       Json?          // retorno bruto da IA
+  emailSubject     String?
+  emailMessageId   String?        @unique
+  notes            String?
+  buyerId          String?
+  buyer            User?          @relation("buyer", fields: [buyerId], references: [id])
+  arrivedAt        DateTime?
+  arrivedById      String?
+  arrivedBy        User?          @relation("receiver", fields: [arrivedById], references: [id])
+  lateNotifiedAt   DateTime?
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  items       PurchaseItem[]
+  attachments Attachment[]
+  events      Event[]
+
+  @@index([status])
+  @@index([orderNumber])
+}
+
+model PurchaseItem {
+  id          String   @id @default(cuid())
+  purchaseId  String
+  purchase    Purchase @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  description String
+  quantity    Int      @default(1)
+  unitPrice   Decimal? @db.Decimal(10, 2)
+  requestId   String?
+  request     Request? @relation(fields: [requestId], references: [id])
+  confidence  Int?     // confiança da IA no vínculo (0-100)
+}
+
+enum AttachmentKind {
+  PRINT
+  EMAIL
+  FOTO_CHEGADA
+}
+
+/// Imagens guardadas no próprio banco (volume pequeno, simplifica a hospedagem)
+model Attachment {
+  id          String         @id @default(cuid())
+  kind        AttachmentKind
+  mime        String
+  data        Bytes
+  purchaseId  String?
+  purchase    Purchase?      @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  createdAt   DateTime       @default(now())
+
+  receivedRequests Request[] @relation("receivedPhoto")
+}
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title     String
+  body      String
+  url       String
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, readAt])
+}
+
+model PushSubscription {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  endpoint  String   @unique
+  p256dh    String
+  auth      String
+  createdAt DateTime @default(now())
+}
+
+/// Histórico (quem fez o quê e quando)
+model Event {
+  id         String    @id @default(cuid())
+  message    String
+  userId     String?
+  user       User?     @relation(fields: [userId], references: [id])
+  requestId  String?
+  request    Request?  @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  purchaseId String?
+  purchase   Purchase? @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  createdAt  DateTime  @default(now())
+}
